@@ -31,6 +31,9 @@ Prior art worth knowing: [theantichris/granola](https://github.com/theantichris/
 ## Quick start
 
 ```bash
+# One-time setup (only if Granola is on a build that writes supabase.json.enc):
+pip3 install --user cryptography
+
 # Full export — meetings + transcripts + AI summaries + attachments
 # + auxiliary endpoints (folders, recipes, templates, people, etc.)
 python3 ~/.claude/skills/granola-export/scripts/extract.py
@@ -64,8 +67,8 @@ If the access token is stale, the script prints a clear refresh hint. To refresh
 ## Auth model (one-page summary)
 
 - **Granola uses WorkOS** for auth. Cognito tokens also appear in `supabase.json` but are legacy and typically long-expired — vestigial from before the WorkOS migration. Use the WorkOS token, not Cognito.
-- Tokens live in `~/Library/Application Support/Granola/supabase.json` as **JSON-stringified inner JSON** (`jq -r '.workos_tokens' | jq -r '.access_token'`).
-- WorkOS `access_token` TTL: **~1 hour**. Refresh token long-lived.
+- Tokens live in `~/Library/Application Support/Granola/supabase.json` (older builds) **or** `supabase.json.enc` (Granola ≥ ~v7.227, May 2026) as **JSON-stringified inner JSON** (`jq -r '.workos_tokens' | jq -r '.access_token'`). The script auto-detects and decrypts the `.enc` form when needed — see `references/auth.md` for the scheme. Decryption requires the `cryptography` Python package and a one-time **Always Allow** click on the macOS Keychain prompt.
+- WorkOS `access_token` TTL: **~1 hour** (recent builds extend this to ~6 hours). Refresh token long-lived.
 - Auth header: `Authorization: Bearer <access_token>`.
 - All responses are gzipped — always send `Accept-Encoding: gzip` and use `--compressed`.
 
