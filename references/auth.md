@@ -8,7 +8,7 @@
 - Legacy IdP: **AWS Cognito** — tokens still stored in `supabase.json` but expired and unused
 - Token transport: **Bearer** in `Authorization` header
 - Token TTL: ~**1 hour** for the WorkOS access_token; refresh_token is long-lived
-- Storage: `~/Library/Application Support/Granola/supabase.json`
+- Storage: `~/Library/Application Support/Granola/supabase.json` (older builds) **OR** `supabase.json.enc` (newer builds with `encrypted_supabase_storage` feature flag enabled — see [Encrypted token storage](#encrypted-token-storage-newer-builds) below)
 - Refresh path: WorkOS OAuth2 token endpoint at `https://auth.granola.ai/oauth2/token`
 
 The Cognito tokens in `supabase.json` are a leftover from before the WorkOS migration. They're typically long-expired but still present in the file — Granola doesn't clean them up. Don't be confused by them; use the WorkOS token instead.
@@ -121,6 +121,86 @@ The `scripts/refresh_token.sh` helper does exactly this and prints just the new 
 **Note:** the refresh script does *not* write the new token back to `supabase.json`. Granola's desktop app maintains that file on its own schedule, and rewriting it could confuse the app's state machine. For one-off refreshes, just keep the new token in an env var (`export TOKEN=$(./refresh_token.sh)`).
 
 **Easiest fallback if refresh fails:** open the Granola desktop app for a few seconds. It silently refreshes its own token on launch and writes a fresh one back to `supabase.json`. Then re-run extract.py.
+
+## Encrypted token storage (newer builds)
+
+Starting around Granola v7.227 (May 2026), the Mac app stops writing plaintext `supabase.json` once the `encrypted_supabase_storage` feature flag flips on, and writes `supabase.json.enc` instead. The scheme — reverse-engineered from the bundled `dist-electron/main/index.js` — is two-tier:
+
+```
+Keychain key  ──(Electron safeStorage, AES-128-CBC + PBKDF2)──▶  storage.dek
+storage.dek                                                         │
+   │                                                                ▼
+   └──▶ 32-byte DEK ──(AES-256-GCM)──▶ supabase.json.enc
+```
+
+### Layer 1 — keychain key wraps the DEK (Electron safeStorage)
+
+File: `~/Library/Application Support/Granola/storage.dek` (51 bytes)
+
+```
+[ 3 bytes "v10" prefix ][ 48 bytes AES-128-CBC ciphertext ]
+```
+
+The decryption key is derived from a Keychain-stored password via Chromium's OSCrypt PBKDF2:
+
+```python
+password_str = subprocess.check_output(
+    ["security", "find-generic-password", "-s", "Granola Safe Storage", "-w"]
+).decode().strip()
+key = hashlib.pbkdf2_hmac("sha1", password_str.encode("utf-8"),
+                         b"saltysalt", 1003, dklen=16)
+# IV = 16 spaces (0x20 * 16), PKCS7 padding
+# AES-128-CBC decrypt ciphertext → base64 string → 32-byte DEK
+```
+
+The first time `security` is invoked, macOS shows a Keychain prompt — click **Always Allow** so the script can run unattended.
+
+### Layer 2 — DEK encrypts the token file (AES-256-GCM)
+
+File: `~/Library/Application Support/Granola/supabase.json.enc`
+
+```
+[ 12-byte IV ][ ciphertext ][ 16-byte GCM auth tag ]
+```
+
+```python
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+blob = SUPABASE_ENC_FILE.read_bytes()
+iv, ct_and_tag = blob[:12], blob[12:]
+plaintext = AESGCM(dek).decrypt(iv, ct_and_tag, None)
+data = json.loads(plaintext)
+# Then double-decode each top-level string value as before.
+```
+
+### Mtime-based file selection
+
+Granola itself picks whichever of `supabase.json` or `supabase.json.enc` is newer (see `getStorage()` in the asar bundle). The script matches that behavior — if both files exist, the encrypted one wins when its mtime is later.
+
+### Other encrypted files
+
+The same two-tier scheme also wraps `cache-v6.json.enc` (and `user-preferences.json.enc` when its flag is on). If you need those, reuse `_read_supabase_enc()`'s code with the matching filename — same DEK.
+
+### Reference: the relevant code in `app.asar`
+
+```js
+var DEK_LEN=32, IV_LEN=12, TAG_LEN=16;
+
+function decryptData(blob, key) {
+  let iv  = blob.subarray(0, IV_LEN);
+  let tag = blob.subarray(blob.length - TAG_LEN);
+  let ct  = blob.subarray(IV_LEN, blob.length - TAG_LEN);
+  let d = crypto.createDecipheriv(`aes-256-gcm`, key, iv, {authTagLength: TAG_LEN});
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(ct), d.final()]).toString(`utf8`);
+}
+
+function createDek() {
+  let dek = crypto.randomBytes(32);
+  let wrapped = electron.safeStorage.encryptString(dek.toString(`base64`));
+  fs.writeFileSync(getStorageFilePath(`storage.dek`), wrapped);
+  return dek;
+}
+```
 
 ## Why the file is named `supabase.json`
 

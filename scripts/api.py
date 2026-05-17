@@ -19,8 +19,11 @@ Most callers should use scripts/extract.py instead — this module is the engine
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import json
+import subprocess
 import sys
 import time
 import urllib.request
@@ -34,6 +37,8 @@ from typing import Any
 
 GRANOLA_SUPPORT_DIR = Path.home() / "Library/Application Support/Granola"
 SUPABASE_FILE = GRANOLA_SUPPORT_DIR / "supabase.json"
+SUPABASE_ENC_FILE = GRANOLA_SUPPORT_DIR / "supabase.json.enc"
+DEK_FILE = GRANOLA_SUPPORT_DIR / "storage.dek"
 LOCAL_STATE_FILE = GRANOLA_SUPPORT_DIR / "local-state.json"
 
 API_BASE = "https://api.granola.ai"
@@ -56,18 +61,98 @@ class TokenError(Exception):
     """Raised when token loading or refresh fails."""
 
 
+def _safestorage_decrypt(blob: bytes, password: bytes) -> bytes:
+    """
+    Decrypt an Electron safeStorage blob (macOS variant).
+
+    Format: b'v10' + AES-128-CBC ciphertext.
+    Key:    PBKDF2-SHA1(password, salt='saltysalt', iter=1003, dkLen=16).
+    IV:     16 spaces.
+    Padding: PKCS7.
+    """
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.backends import default_backend
+    except ImportError as e:
+        raise TokenError(
+            "The 'cryptography' package is required to decrypt supabase.json.enc "
+            "on newer Granola builds. Install it with: pip3 install --user cryptography"
+        ) from e
+    if not blob.startswith(b"v10"):
+        raise TokenError(f"safeStorage blob missing v10 prefix: {blob[:3]!r}")
+    ct = blob[3:]
+    key = hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1003, dklen=16)
+    cipher = Cipher(algorithms.AES(key), modes.CBC(b" " * 16), default_backend())
+    pt_padded = cipher.decryptor().update(ct) + cipher.decryptor().finalize()
+    pad_len = pt_padded[-1]
+    return pt_padded[:-pad_len]
+
+
+def _get_dek() -> bytes:
+    """Unwrap Granola's storage.dek using the macOS Keychain key."""
+    if not DEK_FILE.exists():
+        raise TokenError(
+            f"DEK file not found at {DEK_FILE}. "
+            "The Granola app probably hasn't initialized encrypted storage yet."
+        )
+    try:
+        password_str = subprocess.check_output(
+            ["security", "find-generic-password", "-s", "Granola Safe Storage", "-w"],
+            stderr=subprocess.PIPE,
+        ).decode().strip()
+    except subprocess.CalledProcessError as e:
+        raise TokenError(
+            "Could not read 'Granola Safe Storage' from macOS Keychain. "
+            "Open Keychain Access and verify the entry exists, or click "
+            "'Always Allow' if a prompt appeared. stderr: " + e.stderr.decode()
+        ) from e
+    pt = _safestorage_decrypt(DEK_FILE.read_bytes(), password_str.encode("utf-8"))
+    dek = base64.b64decode(pt)
+    if len(dek) != 32:
+        raise TokenError(f"Unwrapped DEK has wrong length: {len(dek)} (expected 32)")
+    return dek
+
+
+def _read_supabase_enc() -> dict:
+    """Decrypt supabase.json.enc → outer dict (values still JSON-stringified strings)."""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as e:
+        raise TokenError(
+            "The 'cryptography' package is required to decrypt supabase.json.enc. "
+            "Install it with: pip3 install --user cryptography"
+        ) from e
+    dek = _get_dek()
+    blob = SUPABASE_ENC_FILE.read_bytes()
+    iv, ct_and_tag = blob[:12], blob[12:]
+    plaintext = AESGCM(dek).decrypt(iv, ct_and_tag, None)
+    return json.loads(plaintext)
+
+
 def _read_supabase_json() -> dict:
     """
-    Read the Granola Mac app's supabase.json. Note: top-level values are
-    JSON-stringified inner JSON (a JSON.stringify was applied before storage).
-    Both layers must be parsed.
+    Read the Granola Mac app's session tokens. Granola writes either a
+    plaintext supabase.json or an encrypted supabase.json.enc (newer builds
+    with the `encrypted_supabase_storage` feature flag enabled); we prefer
+    whichever is most recently modified, matching the app's own behavior.
+
+    Top-level values are JSON-stringified inner JSON (a JSON.stringify was
+    applied before storage), so both layers must be parsed.
     """
-    if not SUPABASE_FILE.exists():
+    plain_mtime = SUPABASE_FILE.stat().st_mtime if SUPABASE_FILE.exists() else 0
+    enc_mtime = SUPABASE_ENC_FILE.stat().st_mtime if SUPABASE_ENC_FILE.exists() else 0
+
+    if enc_mtime == 0 and plain_mtime == 0:
         raise TokenError(
-            f"Granola auth file not found at {SUPABASE_FILE}. "
-            "Is the Granola Mac app installed and logged in?"
+            f"Neither {SUPABASE_FILE.name} nor {SUPABASE_ENC_FILE.name} found in "
+            f"{GRANOLA_SUPPORT_DIR}. Is the Granola Mac app installed and logged in?"
         )
-    outer = json.loads(SUPABASE_FILE.read_text())
+
+    if enc_mtime > plain_mtime:
+        outer = _read_supabase_enc()
+    else:
+        outer = json.loads(SUPABASE_FILE.read_text())
+
     parsed = {}
     for key, val in outer.items():
         if isinstance(val, str) and val.startswith("{"):
